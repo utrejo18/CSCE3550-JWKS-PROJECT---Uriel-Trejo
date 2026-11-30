@@ -47,7 +47,7 @@ export NOT_MY_KEY="$(openssl rand -hex 32)"
 ```
 
 Use the same encryption key when opening an existing database.
-Move any old project 2 database out of the project folder first.
+Move any old database out of the project folder first.
 
 Input this:
 ```bash
