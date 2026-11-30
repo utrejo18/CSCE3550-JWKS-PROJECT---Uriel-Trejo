@@ -3,6 +3,7 @@
 
 #### UPDATES: 
 For project 2, I added SQLite so the private keys are saved in a database instead of only being kept in memory. Updates were made to KeyManager.h, KeyManager.cpp, and JwtService.cpp to implement SQLite.
+
 For project 3, I added AES encryption for the private keys stored in the database, user registration, password hashing using Argon2, and logging of authentication requests. The tests were also updated to test the new features.
 
 This project is a small HTTP server I made in C++. It creates RSA keys, shows
