@@ -31,8 +31,7 @@ What my project does:
 ## How to build:
 Install the new dependencies:
 ```bash
-brew install argon2 nlohmann-json
-brew install openssl@3 sqlite argon2 nlohmann-json
+brew install cmake openssl@3 sqlite argon2 nlohmann-json
 ```
 
 Open the terminal in the project folder and run this FIRST:
