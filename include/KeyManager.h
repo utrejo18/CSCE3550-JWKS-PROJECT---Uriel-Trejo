@@ -27,7 +27,11 @@ public:
     KeyManager(const KeyManager&) = delete;
     KeyManager& operator=(const KeyManager&) = delete;
 
+    bool registerUser(const std::string& username, const std::string& email, const std::string& passwordHash) const;
+    void logAuth(const std::string& ip, const std::string& username) const;
+
 private:
+    std::string encryptionKey;
     sqlite3* database;
     void createTable();
     void ensureKeys();

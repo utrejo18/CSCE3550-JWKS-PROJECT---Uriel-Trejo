@@ -7,3 +7,6 @@ coverage.*.html
 *.gcov
 .DS_Store
 
+*.db
+*.db-*
+.env

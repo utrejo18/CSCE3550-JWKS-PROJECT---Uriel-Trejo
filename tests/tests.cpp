@@ -219,16 +219,135 @@ void testInvalidDatabase() {
     expect(caught, "invalid database path is rejected");
 }
 
+//This tests user registration and duplicate users
+void testRegistration(const KeyManager& keys, const JwtService& jwt) {
+    const RequestRouter router(keys, jwt);
+
+    const HttpResponse response = router.handleRequest({
+        "POST", "/register",
+        "{\"username\":\"testuser\",\"email\":\"test@example.com\"}"
+    });
+
+    expect(response.status == 201, "user registration succeeds");
+    expect(response.body.find("\"password\"") != string::npos,
+           "registration returns a password");
+
+    const HttpResponse duplicate = router.handleRequest({
+        "POST", "/register",
+        "{\"username\":\"testuser\",\"email\":\"test@example.com\"}"
+    });
+
+    expect(duplicate.status == 409, "duplicate user is rejected");
+
+    expect(router.handleRequest({"POST", "/register", "{}"}).status == 400,
+           "invalid registration is rejected");
+
+    expect(router.handleRequest({"GET", "/register", ""}).status == 405,
+           "GET registration is rejected");
+}
+
+//This tests encrypted keys, hashed passwords and authentication logs
+void testDatabaseSecurity() {
+    const string file = "jwks_security_test.db";
+    remove(file.c_str());
+
+    {
+        KeyManager keys(file);
+        JwtService jwt(keys);
+        const RequestRouter router(keys, jwt);
+
+        const HttpResponse registration = router.handleRequest({
+            "POST", "/register",
+            "{\"username\":\"securityuser\",\"email\":\"security@example.com\"}"
+        });
+
+        expect(registration.status == 201, "security test user is registered");
+
+        const HttpResponse auth = router.handleRequest({
+            "POST", "/auth",
+            "{\"username\":\"securityuser\"}"
+        });
+
+        expect(auth.status == 200, "authentication succeeds");
+
+        sqlite3* database = nullptr;
+        int result = sqlite3_open(file.c_str(), &database);
+
+        expect(result == SQLITE_OK, "security database opens");
+
+        if (result == SQLITE_OK) {
+            sqlite3_stmt* statement = nullptr;
+
+            //Checks that the private keys are encrypted
+            const char* sql = "SELECT COUNT(*) FROM keys WHERE "
+                              "CAST(key AS TEXT) LIKE "
+                              "'-----BEGIN ENCRYPTED PRIVATE KEY-----%'";
+
+            if (sqlite3_prepare_v2(database, sql, -1, &statement, nullptr) == SQLITE_OK) {
+                expect(sqlite3_step(statement) == SQLITE_ROW &&
+                       sqlite3_column_int(statement, 0) == 2,
+                       "private keys are encrypted");
+            } else {
+                expect(false, "encrypted key query succeeds");
+            }
+
+            sqlite3_finalize(statement);
+            statement = nullptr;
+
+            //Checks that the password is hashed using Argon2
+            sql = "SELECT COUNT(*) FROM users WHERE "
+                  "password_hash LIKE '$argon2id$%'";
+
+            if (sqlite3_prepare_v2(database, sql, -1, &statement, nullptr) == SQLITE_OK) {
+                expect(sqlite3_step(statement) == SQLITE_ROW &&
+                       sqlite3_column_int(statement, 0) == 1,
+                       "password is hashed using Argon2");
+            } else {
+                expect(false, "password hash query succeeds");
+            }
+
+            sqlite3_finalize(statement);
+            statement = nullptr;
+
+            //Checks that the authentication request was logged
+            sql = "SELECT COUNT(*) FROM auth_logs WHERE "
+                  "user_id = 1 AND request_ip = '127.0.0.1' "
+                  "AND request_timestamp IS NOT NULL";
+
+            if (sqlite3_prepare_v2(database, sql, -1, &statement, nullptr) == SQLITE_OK) {
+                expect(sqlite3_step(statement) == SQLITE_ROW &&
+                       sqlite3_column_int(statement, 0) == 1,
+                       "authentication request is logged");
+            } else {
+                expect(false, "authentication log query succeeds");
+            }
+
+            sqlite3_finalize(statement);
+        }
+
+        sqlite3_close(database);
+    }
+
+    remove(file.c_str());
+}
+
 
 int main() {
     testBase64Url();
-    KeyManager keys;
+
+    //Creates a separate database for testing
+    KeyManager keys(":memory:");
+
     JwtService jwt(keys);
     testKeysAndJwks(keys);
     testTokens(keys, jwt);
     testRouter(keys, jwt);
     testDatabaseStorage();
     testInvalidDatabase();
+
+    //Tests
+    testRegistration(keys, jwt);
+    testDatabaseSecurity();
 
     if (failures != 0) {
         cerr << failures << " test(s) failed\n";

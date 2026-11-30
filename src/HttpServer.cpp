@@ -1,5 +1,8 @@
 #include "HttpServer.h"
 #include <cstdlib>
+#include <algorithm>
+#include <cctype>
+#include <stdexcept>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -14,6 +17,9 @@ using namespace std;
 string reasonPhrase(int status) {
     // The text shown after an HTTP status code.
     if (status == 200) return "OK";
+    if (status == 201) return "Created";
+    if (status == 400) return "Bad Request";
+    if (status == 409) return "Conflict";
     if (status == 404) return "Not Found";
     if (status == 405) return "Method Not Allowed";
     return "Internal Server Error";
@@ -45,7 +51,27 @@ HttpRequest readRequest(int client) {
     //The first line of the HTTP request contains target and method, which are then used to figure out what the HTTP response should be
     stream >> request.method >> request.target;
     size_t bodyStart = raw.find("\r\n\r\n");
-    if (bodyStart != string::npos) request.body = raw.substr(bodyStart + 4);
+    if (bodyStart == string::npos) throw runtime_error("Incomplete headers");
+    //Read the full body using Content-Length
+    istringstream headers(raw.substr(0, bodyStart));
+    string line;
+    size_t length = 0;
+    while (getline(headers, line)) {
+        size_t colon = line.find(':');
+        if (colon == string::npos) continue;
+        string name = line.substr(0, colon);
+        transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return tolower(c); });
+        if (name == "content-length") length = stoul(line.substr(colon + 1));
+        if (name == "transfer-encoding") throw runtime_error("Unsupported transfer encoding");
+    }
+    if (length > 65536) throw runtime_error("Request too large");
+    request.body = raw.substr(bodyStart + 4);
+    while (request.body.size() < length) {
+        ssize_t received = recv(client, buffer, sizeof(buffer), 0);
+        if (received <= 0) throw runtime_error("Incomplete body");
+        request.body.append(buffer, static_cast<size_t>(received));
+    }
+    request.body.resize(length);
     return request;
 }
 
@@ -81,13 +107,26 @@ void HttpServer::listen(unsigned short port) const {
     cout << "JWKS server listening on http://localhost:" << port << endl;
     while (true) {
         //Waits for a client to connect, then connection is accepted and the client socket is returned
-        int client = accept(server, nullptr, nullptr);
+        sockaddr_in clientAddress{};
+        socklen_t clientLength = sizeof(clientAddress);
+        int client = accept(server, reinterpret_cast<sockaddr*>(&clientAddress), &clientLength);
         if (client < 0) continue;
 
         //Reads HTTP request from client, then uses HTTP request to figure what HTTP response should be
         //and then sends response back to client
-        HttpRequest request = readRequest(client);
-        HttpResponse response = router_.handleRequest(request);
+        HttpResponse response{400, "application/json", "{}"};
+        try {
+            HttpRequest request = readRequest(client);
+            char ip[INET_ADDRSTRLEN]{};
+            if (inet_ntop(AF_INET, &clientAddress.sin_addr, ip, sizeof(ip))) request.ip = ip;
+            try {
+                response = router_.handleRequest(request);
+            } catch (const exception&) {
+                response = {500, "application/json", "{}"};
+            }
+        } catch (const exception&) {
+            response = {400, "application/json", "{}"};
+        }
 
         //Builda HTTP response
         string message = "HTTP/1.1 " + to_string(response.status) + " " +

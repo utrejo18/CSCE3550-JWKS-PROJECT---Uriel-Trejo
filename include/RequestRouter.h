@@ -10,6 +10,7 @@ struct HttpRequest {
     std::string method;
     std::string target;
     std::string body;
+    std::string ip = "127.0.0.1";
 };
 
 //What this struct does is that it uses status, contentType, and body to represent a response

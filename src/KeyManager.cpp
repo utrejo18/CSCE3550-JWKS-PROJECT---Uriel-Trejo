@@ -38,6 +38,10 @@ KeyManager::KeyManager(const string& databaseFile) : database(nullptr) {
         throw runtime_error(error);
     }
     try {
+        //Get the encryption password from the environment, not the source code
+        const char* key = getenv("NOT_MY_KEY");
+        if (!key || !*key) throw runtime_error("Set NOT_MY_KEY before starting the server");
+        encryptionKey = key;
         createTable();
         ensureKeys();
     } catch (...) {
@@ -59,6 +63,31 @@ void KeyManager::createTable() {
                       "key BLOB NOT NULL,"
                       "exp INTEGER NOT NULL)";
     checkSQLite(sqlite3_exec(database, sql, nullptr, nullptr, nullptr), database);
+
+    sql = "CREATE TABLE IF NOT EXISTS users("
+          "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+          "username TEXT NOT NULL UNIQUE,"
+          "password_hash TEXT NOT NULL,"
+          "email TEXT UNIQUE,"
+          "date_registered TIMESTAMP DEFAULT CURRENT_TIMESTAMP,"
+          "last_login TIMESTAMP)";
+    checkSQLite(sqlite3_exec(database, sql, nullptr, nullptr, nullptr), database);
+    sql = "CREATE TABLE IF NOT EXISTS auth_logs("
+          "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+          "request_ip TEXT NOT NULL,"
+          "request_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,"
+          "user_id INTEGER,"
+          "FOREIGN KEY(user_id) REFERENCES users(id))";
+    checkSQLite(sqlite3_exec(database, sql, nullptr, nullptr, nullptr), database);
+    sqlite3_stmt* statement = nullptr;
+    checkSQLite(sqlite3_prepare_v2(database,
+        "SELECT COUNT(*) FROM keys WHERE CAST(key AS TEXT) NOT LIKE '-----BEGIN ENCRYPTED PRIVATE KEY-----%'",
+        -1, &statement, nullptr), database);
+    int result = sqlite3_step(statement);
+    bool oldKeys = result == SQLITE_ROW && sqlite3_column_int(statement, 0) > 0;
+    sqlite3_finalize(statement);
+    checkSQLite(result, database);
+    if (oldKeys) throw runtime_error("Move the old database out of the folder first");
 }
 
 //Checks the database for valid and expired keys, then creates missing ones
@@ -112,11 +141,12 @@ void KeyManager::saveKey(time_t expiration) {
     //This converts the private key to PKCS8 PEM that way it can be stored in the database
     BIO* memory = BIO_new(BIO_s_mem());
     if (memory == nullptr || PEM_write_bio_PKCS8PrivateKey(
-            memory, newKeyPair, nullptr, nullptr, 0, nullptr, nullptr) != 1) {
-        BIO_free(memory);
-        EVP_PKEY_free(newKeyPair);
-        throw runtime_error("Could not convert the private key");
-    }
+        memory, newKeyPair, EVP_aes_256_cbc(), encryptionKey.data(),
+        static_cast<int>(encryptionKey.size()), nullptr, nullptr) != 1) {
+    BIO_free(memory);
+    EVP_PKEY_free(newKeyPair);
+    throw runtime_error("Could not convert the private key");
+}
 
     BUF_MEM* buffer = nullptr;
     BIO_get_mem_ptr(memory, &buffer);
@@ -155,7 +185,7 @@ RSAKey KeyManager::readKey(bool expired) const {
     int length = sqlite3_column_bytes(statement, 1);
     time_t expiration = static_cast<time_t>(sqlite3_column_int64(statement, 2));
     BIO* memory = BIO_new_mem_buf(data, length);
-    EVP_PKEY* keyPair = memory ? PEM_read_bio_PrivateKey(memory, nullptr, nullptr, nullptr) : nullptr;
+    EVP_PKEY* keyPair = memory ? PEM_read_bio_PrivateKey(memory, nullptr, nullptr, const_cast<char*>(encryptionKey.c_str())) : nullptr;
     BIO_free(memory);
     sqlite3_finalize(statement);
     if (!keyPair) throw runtime_error("Could not read private key from database");
@@ -226,7 +256,7 @@ string KeyManager::getJWKS(const string& wantedKid) const {
         const void* data = sqlite3_column_blob(statement, 1);
         int length = sqlite3_column_bytes(statement, 1);
         BIO* memory = BIO_new_mem_buf(data, length);
-        EVP_PKEY* keyPair = memory ? PEM_read_bio_PrivateKey(memory, nullptr, nullptr, nullptr) : nullptr;
+        EVP_PKEY* keyPair = memory ? PEM_read_bio_PrivateKey(memory, nullptr, nullptr, const_cast<char*>(encryptionKey.c_str())) : nullptr;
         BIO_free(memory);
         if (!keyPair) {
             sqlite3_finalize(statement);
@@ -247,4 +277,33 @@ string KeyManager::getJWKS(const string& wantedKid) const {
     }
     sqlite3_finalize(statement);
     return json + "]}";
+}
+
+//Stores the username, email and hashed password in SQLite
+bool KeyManager::registerUser(const string& username, const string& email, const string& passwordHash) const {
+    sqlite3_stmt* statement = nullptr;
+    checkSQLite(sqlite3_prepare_v2(database,
+        "INSERT INTO users (username, email, password_hash) VALUES (?, ?, ?)",
+        -1, &statement, nullptr), database);
+    sqlite3_bind_text(statement, 1, username.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(statement, 2, email.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(statement, 3, passwordHash.c_str(), -1, SQLITE_TRANSIENT);
+    int result = sqlite3_step(statement);
+    sqlite3_finalize(statement);
+    if (result == SQLITE_CONSTRAINT) return false;
+    checkSQLite(result, database);
+    return true;
+}
+
+//Logs the request and finds the user ID using the username
+void KeyManager::logAuth(const string& ip, const string& username) const {
+    sqlite3_stmt* statement = nullptr;
+    checkSQLite(sqlite3_prepare_v2(database,
+        "INSERT INTO auth_logs (request_ip, user_id) VALUES (?, (SELECT id FROM users WHERE username = ?))",
+        -1, &statement, nullptr), database);
+    sqlite3_bind_text(statement, 1, ip.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(statement, 2, username.c_str(), -1, SQLITE_TRANSIENT);
+    int result = sqlite3_step(statement);
+    sqlite3_finalize(statement);
+    checkSQLite(result, database);
 }
